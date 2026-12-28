@@ -40,6 +40,10 @@ const ROOT = process.cwd();
 const FRAMES: Record<string, { holds: RegExp; why: string }> = {
   'components/email/email-body-frame.tsx': { holds: /blockMediaSaving\(/, why: 'renders the reader frame; the document comes from buildEmailFrameDocument' },
   'components/email/email-viewer.tsx': { holds: /buildEmailFrameDocument\(/, why: 'the reader' },
+  'components/email/ibis-attachment-dialog.tsx': {
+    holds: /!policy\.noDownloads && !policy\.watermark[\s\S]*!allowsPreview\(\)[\s\S]*print: false[\s\S]*!allowsPreview\(\)[\s\S]*handle\.load\(/,
+    why: 'the read-only Office preview checks the account policy before creating the frame and before sharing bytes, and disables printing',
+  },
   'components/email/thread-conversation-view.tsx': { holds: /buildEmailFrameDocument\(/, why: 'the conversation view' },
   'components/files/eml-preview.tsx': { holds: /attachmentFrameDocument\(/, why: 'an attached message' },
   'components/files/file-preview-modal.tsx': { holds: /attachmentFrameDocument\(/, why: 'an HTML attachment; its PDF frame is only used while neither No downloads nor No printing is on (pdfViaPdfJs)' },

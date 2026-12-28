@@ -1,3 +1,33 @@
+## ibisOffice previews for Bulwark Lite
+
+This fork maintains optional, read-only DOCX, XLSX and PPTX previews for the
+Stalwart target on the `ibis-office` branch. The current base is
+[Bulwark 1.26.1](https://github.com/bulwarkmail/webmail/tree/1.26.1).
+Upstream releases and container images omit this integration.
+
+Build in a **disposable checkout**. The Lite build removes server and test files.
+Replace the example URL with the HTTPS directory of a trusted, self-hosted
+[ibisOffice Web 0.8.13](https://github.com/ibisjp/ibis-office/releases/tag/v0.8.13)
+instance on a separate origin.
+
+```sh
+git clone --branch ibis-office --single-branch https://github.com/fdefilippo/webmail.git webmail-ibis
+cd webmail-ibis
+npm ci
+NEXT_PUBLIC_IBIS_OFFICE_URL=https://office.example.com/ibisoffice/ npm run build:lite -- --target=stalwart --in-place
+```
+
+The viewer receives the attachment contents when the user requests a preview.
+Allow the webmail origin in the viewer’s `frame-ancestors` policy and the viewer
+origin in the webmail’s `frame-src` policy. Serve an empty `empty-resources.txt`
+beside the viewer’s `index.html`. Leave the build variable unset to disable previews.
+
+The file size limit is 25 MiB. Previews are hidden for suspected phishing,
+restricted downloads, required watermarks and blocked third-party traffic.
+The [host bridge and notices](vendor/ibis-office/0.8.13/) are included in this branch.
+
+---
+
 <p>
   <a href="https://bulwarkmail.org"><img src="https://raw.githubusercontent.com/bulwarkmail/.github/main/profile/banner.png" alt="Bulwark: webmail for Stalwart Mail Server. Mail, calendar, contacts and files in one browser client." width="100%" /></a>
 </p>
