@@ -14,8 +14,13 @@ instance on a separate origin.
 git clone --branch ibis-office --single-branch https://github.com/fdefilippo/webmail.git webmail-ibis
 cd webmail-ibis
 npm ci
-NEXT_PUBLIC_IBIS_OFFICE_URL=https://office.example.com/ibisoffice/ npm run build:lite -- --target=stalwart --in-place
+NODE_OPTIONS=--max-old-space-size=6144 \
+  NEXT_PUBLIC_IBIS_OFFICE_URL=https://office.example.com/ibisoffice/ \
+  npm run build:lite -- --target=stalwart --in-place
 ```
+
+The command raises Node’s heap limit for the build. Deploy the resulting
+`bulwark-lite-stalwart.zip` from your own server.
 
 The viewer receives the attachment contents when the user requests a preview.
 Allow the webmail origin in the viewer’s `frame-ancestors` policy and the viewer
