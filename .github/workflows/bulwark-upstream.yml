@@ -1,0 +1,77 @@
+name: Bulwark upstream sync
+run-name: Check Bulwark main and the latest stable release
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+      timezone: Europe/Rome
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bulwark-fork-maintenance
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'fdefilippo/webmail' && github.ref == 'refs/heads/ibis-office'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Fast-forward the mirror without checking out upstream code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          fork=repos/fdefilippo/webmail
+          src=repos/bulwarkmail/webmail
+          before=$(gh api "$fork/git/ref/heads/main" --jq .object.sha)
+          target=$(gh api "$src/git/ref/heads/main" --jq .object.sha)
+          [[ "$before" =~ ^[0-9a-f]{40}$ && "$target" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$before" == "$target" ]]; then
+            echo "Mirror already at $target." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          status=$(gh api "$src/compare/$before...$target?per_page=1" --jq .status)
+          if [[ "$status" != ahead ]]; then
+            echo "::error::main has local commits or upstream history changed. No update made."
+            exit 1
+          fi
+          # Refuse non-fast-forwards even if either repository changed after the comparison.
+          gh api --method PATCH "$fork/git/refs/heads/main" -f sha="$target" -F force=false --silent
+          after=$(gh api "$fork/git/ref/heads/main" --jq .object.sha)
+          [[ "$after" == "$target" ]]
+          echo "Fast-forwarded main from $before to $after." >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    if: github.repository == 'fdefilippo/webmail' && github.ref == 'refs/heads/ibis-office'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check whether ibis-office contains the stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=repos/bulwarkmail/webmail
+          tag=$(gh api "$src/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          status=$(gh api "$src/compare/$tag...fdefilippo:ibis-office?per_page=1" --jq .status)
+          echo "Latest stable [Bulwark $tag](https://github.com/bulwarkmail/webmail/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in
+            ahead|identical)
+              echo "ibis-office includes $tag." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            behind|diverged)
+              echo "::notice title=New stable release::Review Bulwark $tag for ibis-office."
+              echo "Review $tag for ibis-office. No deployment was performed." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) exit 1 ;;
+          esac
