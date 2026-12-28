@@ -41,12 +41,20 @@ jobs:
             echo "::error::main has local commits or upstream history changed. No update made."
             exit 1
           fi
-          # Check both tips again before using GitHub's fork synchronization endpoint.
-          [[ "$(gh api "$fork/git/ref/heads/main" --jq .object.sha)" == "$before" ]]
-          [[ "$(gh api "$src/git/ref/heads/main" --jq .object.sha)" == "$target" ]]
-          echo "Syncing $before to $target"
-          result=$(gh api --method POST "$fork/merge-upstream" -f branch=main --jq .merge_type)
-          [[ "$result" == fast-forward ]]
+          # GITHUB_TOKEN cannot change workflow files. Leave these updates to
+          # the authenticated owner's local check without storing a PAT here.
+          workflows() {
+            gh api "$1/contents/.github/workflows?ref=$2" --jq '.[] | [.name,.sha] | @tsv' | sort
+          }
+          current_files=$(workflows "$fork" "$before")
+          incoming_files=$(workflows "$src" "$target")
+          if [[ "$current_files" != "$incoming_files" ]]; then
+            echo "::warning title=Owner sync needed::Upstream workflow files changed. The local check must fast-forward main."
+            echo "Waiting for the owner's local sync of upstream workflow changes at $target." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Refuse non-fast-forwards even if either repository changed after the comparison.
+          gh api --method PATCH "$fork/git/refs/heads/main" -f sha="$target" -F force=false --silent
           after=$(gh api "$fork/git/ref/heads/main" --jq .object.sha)
           [[ "$after" == "$target" ]]
           echo "Fast-forwarded main from $before to $after." >> "$GITHUB_STEP_SUMMARY"
