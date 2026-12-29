@@ -2,7 +2,7 @@
 
 This fork maintains optional, read-only DOCX, XLSX and PPTX previews for the
 Stalwart target on the `ibis-office` branch. The current base is
-[Bulwark 1.26.1](https://github.com/bulwarkmail/webmail/tree/1.26.1).
+[Bulwark 1.26.3](https://github.com/bulwarkmail/webmail/tree/1.26.3).
 Upstream releases and container images omit this integration.
 
 Build in a **disposable checkout**. The Lite build removes server and test files.
