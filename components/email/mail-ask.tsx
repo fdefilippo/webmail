@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { useAskInPlace, type AskInPlace } from "@/components/ui/ask-in-place";
 import type { Email } from "@/lib/jmap/types";
 import type { ConfirmFn } from "@/lib/mail-removal-confirm";
+import { actionKeyFor } from "@/lib/mail-origin";
 import { emailKeyFor } from "@/lib/thread-utils";
 import { useEmailStoreApi } from "@/hooks/use-email-store-api";
 import { useAuthStore } from "@/stores/auth-store";
@@ -17,11 +18,12 @@ import type { EmailStore } from "@/stores/email/types";
 /** A list row: its button, a swipe, its menu, a key while the cursor is on it. */
 export const rowPlace = (email: Email) => `row:${emailKeyFor(email)}`;
 /** The toolbar of the reader showing this message. Another message there takes the question away. */
-export const readerPlace = (email: Email) => `reader:${emailKeyFor(email)}`;
+export const readerPlace = (email: Email) => `reader:${actionKeyFor(email)}`;
 /** The line above the open folder's list. */
 export const listPlace = (mailboxId: string) => `list:${mailboxId}`;
 /** A folder's row in the folder list, and its row under Favourites. */
-export const folderPlace = (mailboxId: string) => `folder:${mailboxId}`;
+export const folderPlace = (mailboxId: string, login?: string | null) =>
+  login ? `login-folder:${JSON.stringify([login, mailboxId])}` : `folder:${mailboxId}`;
 export const favoritePlace = (mailboxId: string) => `favorite:${mailboxId}`;
 /** The heading above the folders. */
 export const FOLDERS_PLACE = "folders";
@@ -50,8 +52,8 @@ export const MailAskProvider = MailAskContext.Provider;
 export const useMailAsk = () => useContext(MailAskContext);
 
 /** The folder, tag, merged view or search the list shows. */
-export const shownList = (s: EmailStore) => JSON.stringify([
-  s.selectedMailbox, s.selectedKeyword, s.isUnifiedView, s.unifiedRole, s.crossView, s.searchQuery, s.searchFilters, s.searchMailboxId,
+const shownList = (s: EmailStore) => JSON.stringify([
+  s.selectedMailbox, s.selectedKeyword, s.selectedKeywordAccountId, s.isUnifiedView, s.unifiedRole, s.crossView, s.searchQuery, s.searchFilters, s.searchMailboxId,
 ]);
 
 /** Whether what was asked at `at` is still about what is on screen: the login, and for a message the list it is in. */
@@ -72,11 +74,12 @@ export function useMailAskOwner({ ownMessage = false }: { ownMessage?: boolean }
   const { confirm: open, place, askingAt: openAt, dismiss, fallback } = useAskInPlace();
   const [asked, setAsked] = useState({ round: 0, login: "", list: "" });
   const activeAccountId = useAuthStore((s) => s.activeAccountId);
-  const viewingAccountId = useEmailStore((s) => s.viewingAccountId);
-  const list = useEmailStore((s) => (ownMessage ? "" : shownList(s)));
+  const viewingAccountId = useEmailStore((s) => (ownMessage ? null : s.viewingAccountId));
+  // Nothing to compare without a question.
+  const list = useEmailStore((s) => (ownMessage || openAt === null ? "" : shownList(s)));
   const confirm = useCallback<AskInPlace["confirm"]>(async (options) => {
     const onScreen = () => ({
-      login: loginKey(useAuthStore.getState().activeAccountId, emailStore.getState().viewingAccountId),
+      login: loginKey(useAuthStore.getState().activeAccountId, ownMessage ? null : emailStore.getState().viewingAccountId),
       list: ownMessage ? "" : shownList(emailStore.getState()),
     });
     const before = onScreen();

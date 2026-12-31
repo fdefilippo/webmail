@@ -5,7 +5,8 @@ import { usePolicyStore } from './policy-store';
 import type { EmailTemplate } from '@/lib/template-types';
 import { apiFetch } from '@/lib/browser-navigation';
 import { settingsHooks } from '@/lib/plugin-hooks';
-import { generateAccountId } from '@/lib/account-utils';
+import { accountIdFor } from '@/lib/account-utils';
+import { useAccountStore } from './account-store';
 import { subscriptionOwnerFor } from '@/lib/calendar-subscription-sync';
 import {
   asFirstCopy,
@@ -226,9 +227,31 @@ export function withUnstampedWrites<T>(write: () => T): T {
   }
 }
 
+const accountIdOf = (username: string, serverUrl: string) => accountIdFor(useAccountStore.getState().accounts, username, serverUrl);
+
+// A remembered login waiting for sign-in has no session. A login that is
+// merely offline still owns its views.
+function signedInFolderOwners() {
+  return new Set(useAccountStore.getState().accounts.filter(a => !a.awaitingSignIn).map(a => a.id));
+}
+
+function forgetSignedOutViews(set: SetSettings, get: GetSettings, owners: ReadonlySet<string>) {
+  const folders = get().customUnifiedFolders;
+  if (Object.keys(folders).every(id => owners.has(id))) return;
+  // Removing the local copy must not replace the last pending push with
+  // an empty list just before sign-out flushes it.
+  const wasLoading = isLoadingFromServer;
+  isLoadingFromServer = true;
+  try {
+    set({ customUnifiedFolders: Object.fromEntries(Object.entries(folders).filter(([id]) => owners.has(id))) });
+  } finally {
+    isLoadingFromServer = wasLoading;
+  }
+}
+
 /** The account the settings are pushed to, while sync is on. */
 export function syncedAccountId(): string | undefined {
-  return syncUsername && syncServerUrl ? generateAccountId(syncUsername, syncServerUrl) : undefined;
+  return syncUsername && syncServerUrl ? accountIdOf(syncUsername, syncServerUrl) : undefined;
 }
 
 // --- Settings in the account's metadata ----------------------------------------
@@ -523,7 +546,7 @@ async function syncSettingsJob(job: SettingsSyncJob, retries = 1, opts?: { keepa
     syncError('Settings sync failed:', body.error || `status ${res.status}`);
   } else {
     acknowledgeChanges(job.dirty);
-    if (firstCopyFor === generateAccountId(job.username, job.serverUrl)) firstCopyFor = null;
+    if (firstCopyFor === accountIdOf(job.username, job.serverUrl)) firstCopyFor = null;
     syncLog('Settings synced to server successfully');
     void settingsHooks.onSettingsSync.emit({ direction: 'pushed' });
   }
@@ -537,12 +560,24 @@ export function createSettingsSyncActions(set: SetSettings, get: GetSettings, de
    * settings (device-only ones kept) and templates. Never pushed, since
    * sync may still point at the account the state came from.
    */
-  const resetSyncedState = (opts?: { keepCrossAccountViews?: boolean; keepSavedSearches?: boolean }) => {
+  const resetSyncedState = (opts?: {
+    keepCrossAccountViews?: boolean;
+    keepSavedSearches?: boolean;
+    keepFolderOwners?: ReadonlySet<string>;
+  }) => {
     const defaults: Record<string, unknown> = { ...DEFAULT_SETTINGS };
     for (const key of DEVICE_LOCAL_SETTING_KEYS) delete defaults[key];
     // What this person changed under a theme isn't the next one's.
     defaults.themeOverrides = {};
     if (opts?.keepCrossAccountViews) for (const key of CROSS_ACCOUNT_VIEW_KEYS) delete defaults[key];
+    // A login syncs only its own custom views. Keep the other logins' entries
+    // through the reset so the incoming copy can merge with them.
+    const owners = opts?.keepFolderOwners;
+    if (owners) {
+      defaults.customUnifiedFolders = Object.fromEntries(
+        Object.entries(get().customUnifiedFolders).filter(([id]) => owners.has(id)),
+      );
+    }
     if (opts?.keepSavedSearches) delete defaults.savedSearches;
     // What the visitor set on the sign-in page stays, and counts as a
     // change made here, newer than the server copy (lib/signed-out-choices.ts).
@@ -572,7 +607,7 @@ export function createSettingsSyncActions(set: SetSettings, get: GetSettings, de
   return {
     // Settings sync methods
     enableSync: (username: string, serverUrl: string) => {
-      const accountId = generateAccountId(username, serverUrl);
+      const accountId = accountIdOf(username, serverUrl);
       if (blockedSyncAccountId === accountId) {
         syncWarn('Settings sync stays off for', username, '- its settings could not be loaded');
         return;
@@ -605,15 +640,26 @@ export function createSettingsSyncActions(set: SetSettings, get: GetSettings, de
     },
 
     loadFromServer: async (username: string, serverUrl: string) => {
-      const accountId = generateAccountId(username, serverUrl);
+      const accountId = accountIdOf(username, serverUrl);
       const turn = ++loadTurn;
-      const superseded = () => turn !== loadTurn;
+      // Sign-out removes the login before it finishes flushing pending
+      // changes. A reply in that gap must not put its views back.
+      const signedInAtStart = signedInFolderOwners().has(accountId);
+      const superseded = () => turn !== loadTurn || (signedInAtStart && !signedInFolderOwners().has(accountId));
       // Whose settings are here is asked when the answer is applied: another
       // load or another tab may have written them since the request.
       // The storage can be this account's by now while the tab still shows
       // the one before: then what is shown isn't this account's either.
       const isAnothers = (owner: string | null | undefined) => owner !== null && owner !== undefined && owner !== accountId;
       const heldByOther = () => isAnothers(readSettingsOwner()) || isAnothers(shownOwner);
+      // A successful load replaces this login's views. On a fetch error
+      // keep its local copy too. Never carry over a removed login.
+      const folderOwners = (loaded: boolean) => {
+        const owners = signedInFolderOwners();
+        if (!owners.has(accountId)) return undefined;
+        if (loaded) owners.delete(accountId);
+        return owners;
+      };
       // The owner is named first: other tabs go by it when they hear of the writes.
       const takeOver = (keepCrossAccountViews: boolean) => {
         const foreign = heldByOther();
@@ -622,14 +668,14 @@ export function createSettingsSyncActions(set: SetSettings, get: GetSettings, de
         // previous account left in this browser (#1185). Importing merges
         // templates and leaves keys the blob lacks as they are, so that
         // state would carry over and be pushed to this one's server copy.
-        if (foreign) resetSyncedState({ keepCrossAccountViews, keepSavedSearches: true });
+        if (foreign) resetSyncedState({ keepCrossAccountViews, keepSavedSearches: true, keepFolderOwners: folderOwners(true) });
       };
       // The local settings belong to another account and this one's could
       // not be read: show defaults and keep sync off, rather than showing
       // the other account's settings or pushing them under this name.
       const failWithoutForeignState = () => {
         if (heldByOther()) {
-          resetSyncedState({ keepSavedSearches: true });
+          resetSyncedState({ keepSavedSearches: true, keepFolderOwners: folderOwners(false) });
           ownBy(null);
           blockedSyncAccountId = accountId;
         }
@@ -656,7 +702,6 @@ export function createSettingsSyncActions(set: SetSettings, get: GetSettings, de
         const { settings } = await res.json();
         // With several logins on this device, the views spanning them stay
         // as the device has them (see CROSS_ACCOUNT_VIEW_KEYS).
-        const { useAccountStore } = await import('./account-store');
         const keepCrossAccountViews = useAccountStore.getState().accounts.length > 1;
         if (superseded()) {
           syncLog('The settings of', username, 'came too late and are not used');
@@ -713,7 +758,10 @@ export function createSettingsSyncActions(set: SetSettings, get: GetSettings, de
     forgetSyncedSettings: () => {
       // Never synced: the local settings are this device's own and exist
       // nowhere else. Synced but opted out: they were never uploaded either.
-      if (readSettingsOwner() === null || get().settingsSyncDisabled) return;
+      if (readSettingsOwner() === null || get().settingsSyncDisabled) {
+        forgetSignedOutViews(set, get, signedInFolderOwners());
+        return;
+      }
       resetSyncedState();
       ownBy(null);
     },
@@ -769,6 +817,16 @@ export function createSettingsSyncActions(set: SetSettings, get: GetSettings, de
 export function startSettingsSync(store: SettingsStoreApi): void {
   settingsStore = store;
   shownOwner = readSettingsOwner();
+  // Removing a background login need not load settings again. The current
+  // settings owner may also be unknown after an unsuccessful switch.
+  useAccountStore.subscribe?.((state, before) => {
+    if (state.accounts === before.accounts) return;
+    const owners = signedInFolderOwners();
+    if (before.accounts.some(a => !a.awaitingSignIn && !owners.has(a.id))) {
+      forgetSignedOutViews(store.setState, store.getState, owners);
+    }
+  });
+
   // Each change the user makes gets a change time, before the push below
   // reads them. Server loads, policy defaults and the store's own hydration
   // aren't changes made here.
@@ -906,7 +964,7 @@ export function startSettingsSync(store: SettingsStoreApi): void {
   // And when a plugin's on/off, settings or synced storage change (#1327).
   setPluginSyncAccount(() => {
     const target = settingsSyncTarget();
-    return target ? generateAccountId(target.username, target.serverUrl) : null;
+    return target ? accountIdOf(target.username, target.serverUrl) : null;
   });
   onPluginSyncChange(() => {
     if (store.getState().settingsSyncDisabled) return;

@@ -61,6 +61,7 @@ function mockServer(identities = IDENTITIES): Recorded {
         ] }, callId];
       }
       if (name === 'Identity/get') return [name, { list: identities[accountId] ?? [] }, callId];
+      if (name === 'Email/get') return [name, { list: (args.ids as string[]).map((id) => ({ id, blobId: 'as-opened', keywords: { $draft: true } })) }, callId];
       if (name === 'Email/set') {
         if (args.create) {
           rec.emailSetAccount = accountId;
@@ -110,6 +111,16 @@ describe('JMAPClient.sendEmail picks the account that owns the From identity (#1
     const rec = mockServer();
     await send(createClient({ me: 'carol@example.org', grp: 'team' }), 'team@example.org');
     expectAccount(rec, 'grp');
+  });
+
+  it('uses the first group identity for a shared envelope address even when a member id matches the second', async () => {
+    const email = 'team@example.org';
+    const rec = mockServer({ ...IDENTITIES, grp: [{ id: 'first', email }, { id: 'c', email }] });
+    const client = createClient({ me: 'carol@example.org', grp: email });
+    await client.sendEmail(['rcpt@example.net'], 'Subject', 'body', undefined, undefined, 'c', email,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, email);
+    expectAccount(rec, 'grp');
+    expect(rec.identityId).toBe('first');
   });
 
   it('sends an alias identity of the group through the group account', async () => {
@@ -185,7 +196,7 @@ describe('JMAPClient.sendEmail picks the account that owns the From identity (#1
   });
 
   describe('drafts', () => {
-    const draft = (client: JMAPClient, fromEmail: string, draftId?: string, options?: { accountId?: string; previousDraftAccountId?: string }) =>
+    const draft = (client: JMAPClient, fromEmail: string, draftId?: string, options?: { accountId?: string; previousDraftAccountId?: string; previousDraftBlobId?: string }) =>
       client.createDraft(['rcpt@example.net'], 'Subject', 'body', undefined, undefined, 'b', fromEmail, draftId,
         undefined, undefined, undefined, undefined, undefined, options);
 
@@ -207,13 +218,13 @@ describe('JMAPClient.sendEmail picks the account that owns the From identity (#1
       const rec = mockServer();
       // Identity switched from carol to team: the new version goes to the
       // group, the old one is destroyed in carol's account.
-      await draft(createClient({ me: 'carol@example.org', grp: 'team' }), 'team@example.org', 'old-1', { previousDraftAccountId: 'me' });
+      await draft(createClient({ me: 'carol@example.org', grp: 'team' }), 'team@example.org', 'old-1', { previousDraftAccountId: 'me', previousDraftBlobId: 'as-opened' });
       expect(rec.emailSetAccount).toBe('grp');
       expect(rec.destroyAccount).toBe('me');
 
       vi.restoreAllMocks();
       const again = mockServer();
-      await draft(createClient({ me: 'carol@example.org', grp: 'team' }), 'team@example.org', 'old-2', { previousDraftAccountId: 'grp' });
+      await draft(createClient({ me: 'carol@example.org', grp: 'team' }), 'team@example.org', 'old-2', { previousDraftAccountId: 'grp', previousDraftBlobId: 'as-opened' });
       expect(again.destroyAccount).toBe('grp');
     });
   });

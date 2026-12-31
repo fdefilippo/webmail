@@ -15,12 +15,15 @@ import * as browserNavigation from '@/lib/browser-navigation';
 import { useAuthStore } from '../auth-store';
 import { useAccountStore } from '../account-store';
 import {
+  cancelLiteLogin,
+  LITE_LOGIN_TIMEOUT_MS,
   readLiteAccessToken,
   readLiteBasicSession,
   readLiteRefreshToken,
   saveLiteAccessToken,
   saveLiteBasicSession,
   saveLiteRefreshToken,
+  settleLiteTokenStorage,
 } from '@/lib/auth/lite-tokens';
 import { readLiteOAuthFlow, saveLiteOAuthFlow } from '@/lib/auth/lite-oauth';
 import { stalwartAuthenticated } from '@/lib/__tests__/helpers/stalwart-login';
@@ -304,6 +307,51 @@ describe('auth-store in the static Lite build', () => {
     expect(useAccountStore.getState().accounts.map((a) => a.id)).toEqual([id]);
   });
 
+  describe.each([
+    { silent: 'before its answer', path: '/api/auth', headersSent: false, sent: ['/api/auth'] },
+    { silent: 'after the headers of the tokens', path: '/auth/token', headersSent: true, sent: ['/api/auth', '/auth/token'] },
+  ])('at a server that goes silent $silent', ({ path, headersSent, sent }) => {
+    /** A sign-in that waits on the silent server, with the requests it made. */
+    async function waitingSignIn() {
+      const { mock, calls } = stalwartFetch();
+      const answer = mock.getMockImplementation()!;
+      mock.mockImplementation(async (input: FetchInput, init?: FetchInit) => {
+        if (String(input) !== `${SERVER}${path}`) return answer(input, init);
+        calls.push(`${init?.method} ${String(input)}`);
+        const stopped = new Promise<never>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('The operation was aborted', 'AbortError')));
+        });
+        if (!headersSent) return stopped;
+        return new Response(new ReadableStream({ start: (body) => { stopped.catch((error) => body.error(error)); } }));
+      });
+      // The key database of an earlier test must not run into the fake time.
+      await settleLiteTokenStorage();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const signedIn = useAuthStore.getState().login(SERVER, 'alice', 'pw', undefined, true);
+      await vi.waitFor(() => expect(calls).toHaveLength(sent.length));
+      return { signedIn, calls };
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([
+      { end: 'the time-out', stop: () => vi.advanceTimersByTimeAsync(LITE_LOGIN_TIMEOUT_MS), error: 'connection_failed' },
+      { end: 'Cancel', stop: async () => cancelLiteLogin(), error: null },
+    ])('$end ends the sign-in, with no Basic attempt after it and nothing kept', async ({ stop, error }) => {
+      const { signedIn, calls } = await waitingSignIn();
+      await stop();
+
+      expect(await signedIn).toBe(false);
+      expect(useAuthStore.getState()).toMatchObject({ isLoading: false, isAuthenticated: false, error });
+      expect(calls).toEqual(sent.map((to) => `POST ${SERVER}${to}`));
+      expect(connectSpy).not.toHaveBeenCalled();
+      expect(liteStorageKeys()).toEqual([]);
+      expect(useAccountStore.getState().accounts).toEqual([]);
+    });
+  });
+
   it('surfaces a missing MFA code as totp_required', async () => {
     stalwartFetch({ loginAnswer: { type: 'mfaRequired' } });
 
@@ -389,6 +437,20 @@ describe('auth-store in the static Lite build', () => {
     expect(readLiteRefreshToken(0)?.refreshToken).toBe('RT-1');
   });
 
+  it('goes on with its own tokens when another tab signed in at a second server on the host', async () => {
+    saveLiteRefreshToken(0, { serverUrl: SERVER, username: 'alice', refreshToken: 'RT-1' }, false);
+    saveLiteAccessToken(0, 'AT-first', 1800, false);
+    const id = registerAccount('oauth');
+    useAccountStore.getState().updateAccount(id, { rememberMe: false });
+    localStorage.setItem('account-sign-ins', JSON.stringify([{ id, cookieSlot: 0, serverUrl: `${SERVER}/second`, authMode: 'oauth', signInId: 'theirs' }]));
+    stalwartFetch();
+
+    await useAuthStore.getState().checkAuth();
+
+    const { client } = useAuthStore.getState();
+    expect([client?.getServerUrl(), client?.getAuthHeader()]).toEqual([SERVER, 'Bearer AT-first']);
+  });
+
   it('renews on reload once the cached access token is in its last minute', async () => {
     saveLiteRefreshToken(0, { serverUrl: SERVER, username: 'alice', refreshToken: 'RT-1' }, true);
     saveLiteAccessToken(0, 'AT-stale', 30, true);
@@ -440,6 +502,23 @@ describe('auth-store in the static Lite build', () => {
 
     expect(useAccountStore.getState().getAccountById(id)?.hasError).toBe(true);
     expect(readLiteRefreshToken(0)?.refreshToken).toBe('RT-1');
+  });
+
+  it('keeps the account and its tokens while a proxy answers 404 for the mail server', async () => {
+    const id = registerAccount('oauth');
+    saveLiteRefreshToken(0, { serverUrl: SERVER, username: 'alice', refreshToken: 'RT-1', clientId: 'webmail' }, true);
+    const notFound = () => new Response('404 page not found', { status: 404 });
+    // First the renewal, then the session behind it.
+    stalwartFetch({ refreshAnswer: notFound });
+    await useAuthStore.getState().checkAuth();
+    expect(useAccountStore.getState().getAccountById(id)).toMatchObject({ hasError: true, errorMessage: 'Server unreachable' });
+    stalwartFetch();
+    connectSpy.mockRejectedValueOnce(new Error('Failed to get session: 404'));
+    await useAuthStore.getState().checkAuth();
+    expect(useAccountStore.getState().getAccountById(id)).toMatchObject({ hasError: true, errorMessage: 'Server unreachable' });
+    expect(localStorage.getItem('bulwark-lite:refresh:0')).not.toBeNull();
+    await useAuthStore.getState().checkAuth();
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
   });
 
   it('logout wipes the slot from web storage without touching our origin', async () => {
@@ -539,6 +618,33 @@ describe('auth-store in the static Lite build', () => {
     expect(useAccountStore.getState().accounts).toHaveLength(1);
     expect(readLiteRefreshToken(0)?.refreshToken).toBe('RT-2');
     await vi.waitFor(() => expect(revoked).toEqual(['RT-1']));
+  });
+
+  it('keeps an account that signs in again under a new name only when its mailbox is the same, and drops the tokens otherwise', async () => {
+    const { revoked } = stalwartFetch({ revocation: true });
+    const id = registerAccount('oauth');
+    useAccountStore.getState().updateAccount(id, { awaitingSignIn: true, mailboxOwner: 'm1', sessionName: 'alice@example.com' });
+    const before = useAccountStore.getState().getAccountById(id);
+    vi.spyOn(JMAPClient.prototype, 'getSessionUsername').mockReturnValue('alice.new@example.com');
+    const mailbox = (owner: string) => vi.spyOn(JMAPClient.prototype, 'getSessionSnapshot').mockReturnValue({
+      primaryAccounts: { 'urn:ietf:params:jmap:mail': owner },
+      accounts: { [owner]: { isPersonal: true, accountCapabilities: { 'urn:ietf:params:jmap:principals:owner': { accountIdForPrincipal: owner, principalId: owner } } } },
+    } as never);
+    const signIn = () => useAuthStore.getState().login(SERVER, 'alice.new@example.com', 'pw', undefined, true, id);
+
+    mailbox('m2');
+    expect(await signIn()).toBe(false);
+    expect(useAuthStore.getState().error).toBe('other_account');
+    expect(useAccountStore.getState().accounts).toEqual([before]);
+    await vi.waitFor(() => expect(revoked).toEqual(['RT-1']));
+    expect([0, 1].map((slot) => readLiteRefreshToken(slot))).toEqual([null, null]);
+
+    mailbox('m1');
+    vi.spyOn(JMAPClient.prototype, 'getIdentities').mockResolvedValue([{ id: 'i', name: 'Alice', email: 'alice.new@example.com' }, { id: 'j', name: 'Alice', email: 'alice@example.com' }] as never);
+    expect(await signIn()).toBe(true);
+    const account = useAccountStore.getState().getAccountById(id)!;
+    expect(account).toMatchObject({ username: 'alice.new@example.com', authMode: 'oauth' });
+    expect(readLiteRefreshToken(account.cookieSlot)?.username).toBe('alice.new@example.com');
   });
 
   it('an OAuth sign-in to an account already signed in revokes the token of the slot it leaves (#1571)', async () => {

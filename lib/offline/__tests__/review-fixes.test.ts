@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CredentialsRefusedError } from '@/lib/jmap/core/errors';
 import { useAuthStore } from '@/stores/auth-store';
 import { useAccountStore } from '@/stores/account-store';
 import { useEmailStore } from '@/stores/email-store';
@@ -41,6 +42,9 @@ import { getOutboxHooks } from '../outbox-hooks';
 import { shellFiles } from '../shell';
 import { isOfflineNow, OFFLINE_ACCOUNTS_KEY, OFFLINE_EVICTED_KEY, setServerDown, useOfflineStore, writeEnabled } from '../state';
 
+// Whose the store is, isn't asked here (store-owner.test.ts).
+vi.mock('@/lib/offline/state', async (original) => ({ ...(await original<object>()), storeIsOf: () => true }));
+
 function fakeClient(server = 'https://mail.example.org', overrides: Record<string, unknown> = {}) {
   return {
     getServerUrl: () => server,
@@ -76,7 +80,8 @@ beforeEach(async () => {
   localStorage.clear();
   sessionStorage.clear();
   setOnline(true);
-  useOfflineStore.setState({ enabled: [], outbox: [], pendingChanges: 0, conflicts: [], browserOffline: false, downServers: [], startedOffline: false });
+  writeEnabled([]);
+  useOfflineStore.setState({ outbox: [], pendingChanges: 0, conflicts: [], browserOffline: false, downServers: [], startedOffline: false });
   setPolicyOrg({});
   useAccountStore.setState({ accounts: [{ id: 'acc', label: 'alice', serverUrl: 'https://mail.example.org', username: 'alice@example.org' } as never] });
   useAuthStore.setState({ isAuthenticated: true, activeAccountId: 'acc', client: null });
@@ -220,6 +225,7 @@ describe('5: another tab switching it off sticks', () => {
     await vi.waitFor(() => expect(store.has('acc')).toBe(true));
     await new Promise((r) => setTimeout(r, 10));
     store.stop();
+    localStorage.removeItem(OFFLINE_ACCOUNTS_KEY);
     window.dispatchEvent(new StorageEvent('storage', { key: OFFLINE_ACCOUNTS_KEY, newValue: null }));
     expect(useOfflineStore.getState().enabled).toEqual([]);
     await new Promise((r) => setTimeout(r, 20));
@@ -408,6 +414,7 @@ describe('a send the server couldn\'t take right now', () => {
   it.each([
     ['a rate limit', Object.assign(new Error('Rate limited by server'), { name: 'RateLimitError' })],
     ['a login that needs renewing', new Error('Request failed: 401 - ')],
+    ['a login whose password the server refused', new CredentialsRefusedError()],
     ['a store that went away', Object.assign(new Error('gone'), { name: 'StoreOwnerGoneError' })],
     ['a connection lost before the send started', Object.assign(new Error('upload failed'), { name: 'SendNotStartedError' })],
     ['a full disk', Object.assign(new Error('full'), { name: 'QuotaExceededError' })],

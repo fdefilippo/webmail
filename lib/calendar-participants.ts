@@ -12,7 +12,12 @@ export interface ParticipantInfo {
   isOrganizer: boolean;
   /** An attendee whose presence is not required (JSCalendar role `optional`, iCalendar OPT-PARTICIPANT). */
   optional: boolean;
+  /** What they wrote with their answer; none while they are asked again, when a server may still have the old one. */
+  comment?: string;
 }
+
+const commentOf = (p: CalendarParticipant): string | undefined =>
+  (p.participationStatus && p.participationStatus !== 'needs-action' ? p.participationComment ?? undefined : undefined);
 
 export interface StatusCounts {
   accepted: number;
@@ -35,7 +40,7 @@ export function participantLimitOf(error: unknown): number | null {
 }
 
 /** Best-effort scheduling address for a participant, without the mailto: scheme. */
-function getParticipantEmail(p: CalendarParticipant): string {
+export function getParticipantEmail(p: CalendarParticipant): string {
   if (p.email) return p.email;
   if (p.calendarAddress) return calendarEmail(p.calendarAddress);
   if (p.sendTo?.imip) return calendarEmail(p.sendTo.imip);
@@ -146,6 +151,7 @@ export function getParticipantList(event: CalendarEvent, options?: ParticipantLi
       if (!existing.name && p.name) existing.name = p.name;
       if (isOrganizer) existing.isOrganizer = true;
       if (p.roles?.optional) existing.optional = true;
+      if (commentOf(p)) existing.comment ??= commentOf(p);
       existing.status = betterStatus(existing.status, p.participationStatus);
       continue;
     }
@@ -157,6 +163,7 @@ export function getParticipantList(event: CalendarEvent, options?: ParticipantLi
       status: p.participationStatus || 'needs-action',
       isOrganizer,
       optional: !!p.roles?.optional,
+      ...(commentOf(p) ? { comment: commentOf(p) } : {}),
     };
     if (key) byEmail.set(key, entry);
     list.push(entry);
@@ -269,7 +276,9 @@ export function participantsAskedAgain(
       participants[id] = p;
       continue;
     }
-    participants[id] = { ...p, participationStatus: 'needs-action' };
+    // What they wrote was about the answer that is gone.
+    const { participationComment: _comment, ...rest } = p;
+    participants[id] = { ...rest, participationStatus: 'needs-action' } as CalendarParticipant;
     asked = true;
   }
   return asked ? participants : null;
@@ -387,6 +396,8 @@ export function buildParticipantMap(
     const key = email.toLowerCase();
     if (!key || seen.has(key)) return;
     seen.add(key);
+    const asked = !!options.askAgain && !own.has(key);
+    const comment = asked ? null : existing?.[known.get(key)?.id ?? '']?.participationComment;
 
     const current = existing?.[known.get(key)?.id ?? ''];
     const given = known.get(key)?.roles;
@@ -403,7 +414,8 @@ export function buildParticipantMap(
         // Said, now that somebody chose it.
         ...(given?.optional && !a.optional && !participantPlace({ roles: kept }) ? { required: true } : {}),
       },
-      participationStatus: (options.askAgain && !own.has(key) ? undefined : known.get(key)?.status) ?? 'needs-action',
+      participationStatus: (asked ? undefined : known.get(key)?.status) ?? 'needs-action',
+      ...(comment ? { participationComment: comment } : {}),
       scheduleAgent: 'server',
       expectReply: true,
       kind: a.kind ?? existing?.[known.get(key)?.id ?? '']?.kind ?? 'individual',
@@ -445,9 +457,17 @@ export function isForeignPublication(event: Partial<CalendarEvent>, userEmails: 
 }
 
 /**
+ * Some invitations list attendees but name no organizer. Writing those
+ * attendees back can make the current user the organizer.
+ */
+export function hasGuestsWithoutOrganizer(event: CalendarEvent): boolean {
+  return Object.keys(event.participants ?? {}).length > 0 && !eventOrganizer(event);
+}
+
+/**
  * Whether the user writes `event` as its organizer: they organize it under
- * any of `userEmails`, or would on saving it with attendees (an event that
- * names no organizer gets the user, participantFieldsToSave), or the event
+ * any of `userEmails`, or would on inviting guests to an event with no
+ * organizer (participantFieldsToSave), or the event
  * is its organizer's own copy in someone else's account the user writes to -
  * a calendar shared with them, a group's. Stalwart schedules a change from
  * the addresses of the account the event is in, and `isOrigin` is its word
@@ -478,7 +498,7 @@ export function movedEventUpdates<T extends Partial<CalendarEvent>>(
   updates: T,
   userEmails: string[],
 ): { updates: T & Partial<Pick<CalendarEvent, 'participants'>>; sendSchedulingMessages: true | undefined } {
-  if (!event?.participants || Object.keys(event.participants).length === 0 || !userOrganizes(event, userEmails)) {
+  if (!event?.participants || Object.keys(event.participants).length === 0 || !eventOrganizer(event) || !userOrganizes(event, userEmails)) {
     return { updates, sendSchedulingMessages: undefined };
   }
   const participants = participantsAskedAgain(event, userEmails);

@@ -539,6 +539,26 @@ export function buildFallbackExcludePatch(
 }
 
 /**
+ * `patch` alone as the occurrence's override, without start or duration (for
+ * mayRSVP-only calendars). An override the occurrence has already (a moved or
+ * retitled meeting) is patched field by field, so it keeps what it holds.
+ */
+export function buildMinimalOverridePatch(
+  instance: OccurrenceOverrideContext,
+  patch: Partial<CalendarEvent>,
+): Partial<CalendarEvent> | null {
+  const key = resolveOverrideKey(instance);
+  if (!key) return null;
+  const fields = overrideEntryFields(patch);
+  if (instance.recurrenceOverrides && key in instance.recurrenceOverrides) {
+    return Object.fromEntries(
+      Object.entries(fields).map(([field, value]) => [`recurrenceOverrides/${key}/${field}`, value]),
+    ) as Partial<CalendarEvent>;
+  }
+  return overrideEntryPatch(instance, key, fields);
+}
+
+/**
  * What a new override copies from its occurrence, unless the change sets it
  * itself. Stalwart stores an override as a VEVENT holding only the override's
  * own properties, so without these the occurrence loses its title, place,
@@ -576,6 +596,8 @@ const NEW_OVERRIDE_SERIES_KEYS = ['privacy', 'organizerCalendarAddress'] as cons
 export interface OverridePatchOptions {
   /** Include the series keys, for an override written on the base event. */
   seriesKeys?: boolean;
+  /** A local attendee edit leaves the invitation's guest list on the series. */
+  asOrganizer?: boolean;
 }
 
 /**
@@ -606,10 +628,12 @@ export function withNewOverrideDetails(
   patch: Partial<CalendarEvent>,
   options: OverridePatchOptions = {},
 ): Partial<CalendarEvent> {
-  if (!createsOverride(occurrence)) return options.seriesKeys ? withOverrideOrganizer(occurrence, patch) : patch;
+  const localEdit = options.asOrganizer === false && patch.participants === undefined;
+  if (!createsOverride(occurrence)) return options.seriesKeys && !localEdit ? withOverrideOrganizer(occurrence, patch) : patch;
   const names = options.seriesKeys ? [...NEW_OVERRIDE_COPIED_KEYS, ...NEW_OVERRIDE_SERIES_KEYS] : NEW_OVERRIDE_COPIED_KEYS;
   const details: Record<string, unknown> = {};
   for (const name of names) {
+    if (localEdit && (name === 'participants' || name === 'organizerCalendarAddress')) continue;
     if (!(name in patch) && occurrence[name] != null) details[name] = occurrence[name];
   }
   return { ...details, ...patch };

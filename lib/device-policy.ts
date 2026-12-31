@@ -32,6 +32,7 @@ import { desktopOfflinePolicy } from '@/lib/desktop/policy';
 import { policyForAccount, subjectForAccount } from '@/lib/org/account-subjects';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
+import { sourceElsewhere, type SourceStamps } from '@/stores/email/routing';
 import type { StoreGet } from '@/stores/email/types';
 import { usePolicyStore } from '@/stores/policy-store';
 
@@ -59,7 +60,7 @@ export type DeviceSubject = string | null | undefined | { sourceClientAccountId?
  * it is shown in, when that is a folder's own tab.
  */
 export function deviceSubjectOf(email: { sourceClientAccountId?: string | null } | null | undefined, view: StoreGet = useEmailStore.getState): string | null {
-  return email?.sourceClientAccountId ?? view().viewingAccountId ?? null;
+  return email?.sourceClientAccountId ?? sourceElsewhere(view(), email as SourceStamps | null)?.login ?? view().viewingAccountId ?? null;
 }
 
 function accountIdOf(subject: DeviceSubject): string | null {
@@ -85,6 +86,12 @@ export function devicesForAccount(subject: DeviceSubject): DevicePolicy {
   // value that makes no sense: noOffline wipes, and offlineAllowed asks about that one itself.
   const offline = desktopOfflinePolicy();
   return offline.forced === false && !offline.invalid ? { ...devices, noOffline: true } : devices;
+}
+
+/** Whether a forced sign-out of the account may delete its data here at once. Also while the policy isn't known: it is asked again later. */
+export function mayWipeOnForcedSignOut(accountId: string): boolean {
+  const { loaded, partial, missing } = usePolicyStore.getState();
+  return !loaded || partial || missing || devicesForAccount(accountId).wipeOnForcedSignOut;
 }
 
 /** What applies to anyone, with no account's groups: for data of an account nobody here is signed in to. */

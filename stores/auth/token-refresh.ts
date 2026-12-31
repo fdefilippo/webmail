@@ -1,9 +1,11 @@
 import { useAccountStore, type AccountEntry } from '@/stores/account-store';
 import { debug } from '@/lib/debug';
 import { replaceWindowLocation } from '@/lib/browser-navigation';
+import { isStoreInTheWay } from '@/lib/offline/state';
 import { flushComposers } from '@/lib/compose-flush-registry';
 import { notifyParent } from '@/lib/iframe-bridge';
 import { authHooks } from '@/lib/plugin-hooks';
+import { LOGIN_REFUSED_EVENT, type LoginRefusedDetail } from '@/lib/auth/login-news';
 import { requestWindowSession } from '@/lib/popout/channel';
 import { isPopoutWindow } from '@/lib/popout/window-role';
 import type { AuthState, AuthSet, AuthGet } from './types';
@@ -14,7 +16,8 @@ import { EXPIRY_DRAFT_FLUSH_MS, noteRefusedLogin, saveDraftsBeforeExpiry } from 
 import { forgetLoginRows, requireAccountSignIn } from './account-eviction';
 import { markSessionExpired } from './login-redirect';
 import { refreshInFlight, trackRefresh, refreshDone, nextRefreshRetrySeconds, resetRefreshBackoff, MAX_PERMANENT_REFRESH_FAILURES, recordPermanentRefreshFailure, scheduleRefresh, clearRefreshTimer } from './refresh-schedule';
-import { adoptSignInOf, signInElsewhere, signInGenerations } from './session-ownership';
+import { mailServerKey } from '@/lib/offline/state';
+import { adoptSignInOf, signedInAtOtherServer, signInElsewhere, signInGenerations } from './session-ownership';
 import { connectSlotClient } from './slot-restore';
 
 /** Renewing an account's access token. */
@@ -39,9 +42,13 @@ async function renewSharedToken(accountId: string): Promise<string | null> {
   const rejected = client.getAuthHeader();
   try {
     const answer = await requestWindowSession({ accountId, rejectedAuthHeader: rejected });
-    const shared = answer?.sessions.find((session) => session.accountId === accountId);
+    const shared = answer?.sessions.find((session) => session.accountId === accountId && mailServerKey(session.serverUrl) === mailServerKey(client.getServerUrl()));
     if (shared) return shared.authHeader === rejected ? null : bearerToken(shared.authHeader);
 
+    if (signedInAtOtherServer(accountId, client.getServerUrl())) {
+      window.dispatchEvent(new Event(SHARED_SESSION_ENDED_EVENT));
+      return null;
+    }
     let res = await fetchSlotAccessToken(account.cookieSlot, { remember: account.rememberMe, account });
     if (res.ok) {
       let { access_token } = await res.json();
@@ -66,6 +73,11 @@ async function renewSharedToken(accountId: string): Promise<string | null> {
 /** The accounts whose outdated sign-in was dealt with, by id and sign-in: every refused request asks again. */
 const outdated = new Set<string>();
 
+function sayPageRefused(account: AccountEntry): void {
+  const detail: LoginRefusedDetail = { account: account.email || account.username, ended: true, draftsUnsaved: false };
+  window.dispatchEvent(new CustomEvent(LOGIN_REFUSED_EVENT, { detail }));
+}
+
 /**
  * The page runs on a sign-in of the account that another tab replaced. When
  * it is the one on screen, its open messages are saved and the page starts
@@ -75,7 +87,11 @@ const outdated = new Set<string>();
 export async function startPageAgain(get: AuthGet, account: AccountEntry): Promise<void> {
   clearRefreshTimer(account.id);
   const key = `${account.id}|${account.signedInAt ?? ''}`;
-  if (outdated.has(key)) return;
+  if (outdated.has(key)) {
+    // Held open by a message or another account, and by now without a password the server takes.
+    if (clients.get(account.id)?.isPasswordRefused?.()) sayPageRefused(account);
+    return;
+  }
   outdated.add(key);
   const reloadLoses = useAccountStore.getState().accounts.some((other) => other.id !== account.id && !other.rememberMe && clients.has(other.id));
   if (get().activeAccountId !== account.id || reloadLoses) return notifySignInAgain();
@@ -97,7 +113,7 @@ export async function startPageAgain(get: AuthGet, account: AccountEntry): Promi
  * again. In the background, a new client takes over from it; when that fails,
  * the account has none, and the next switch to it tries again.
  */
-async function takeUpNewSignIn(set: AuthSet, get: AuthGet, { id }: AccountEntry): Promise<void> {
+export async function takeUpNewSignIn(set: AuthSet, get: AuthGet, { id }: AccountEntry): Promise<void> {
   const { getAccountById, updateAccount } = useAccountStore.getState();
   const account = getAccountById(id);
   if (!account) return;
@@ -113,7 +129,7 @@ async function takeUpNewSignIn(set: AuthSet, get: AuthGet, { id }: AccountEntry)
     // Signed out, or connected by a switch to it meanwhile.
     if (!current || current.awaitingSignIn || clients.has(id)) return;
     if (read.credential) {
-      await connectSlotClient(set, get, current, read.credential);
+      await connectSlotClient(set, get, current, read.credential, { newSignIn: true });
       updateAccount(id, { isConnected: true, hasError: false, errorMessage: undefined });
       set((state) => ({ connectedAccountsRevision: state.connectedAccountsRevision + 1 }));
       return;
@@ -121,6 +137,11 @@ async function takeUpNewSignIn(set: AuthSet, get: AuthGet, { id }: AccountEntry)
     refused = read.answer.status < 500 && read.answer.status !== 429;
   } catch (error) {
     debug.error(`Could not connect ${id} with its new sign-in:`, error);
+    // The slot has a sign-in that didn't get through: a start would take it for one that had.
+    if (isStoreInTheWay(error)) {
+      await requireAccountSignIn(id, get().client);
+      return notifySignInAgain();
+    }
   }
   if (clients.has(id)) return;
   if (get().activeAccountId !== id) forgetLoginRows(set, id, get().client);
@@ -232,6 +253,12 @@ export function tokenRefreshActions(set: AuthSet, get: AuthGet): Pick<AuthState,
       if (account?.awaitingSignIn) return null;
       // Signed in with a password or a pasted token: there is nothing to renew.
       if (account && account.authMode !== 'oauth') return null;
+      // Another tab signed in at another server on the host: its tokens aren't for this page's client.
+      const usedServer = accountId ? clients.get(accountId)?.getServerUrl() ?? account?.serverUrl : undefined;
+      if (account && usedServer && signedInAtOtherServer(account.id, usedServer)) {
+        await leaveLostSlot(get, account);
+        return null;
+      }
       const accountGeneration = account ? signInGenerations.get(account.id) ?? 0 : 0;
       const slot = account?.cookieSlot ?? 0;
       // The account is being signed out: a renewal now would only undo that.
